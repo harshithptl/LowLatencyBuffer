@@ -18,7 +18,16 @@
 #include "llb/order_book.hpp"
 #include "llb/ingress_message.hpp"
 
-const double NS_PER_TICK = 41.6666666667;
+// The counter's frequency comes from the hardware (cntfrq_el0). On an M4 it
+// reports 1 GHz (1 ns per tick), though the value only advances in ~41.67 ns
+// steps. Do not confuse it with mach_absolute_time, whose units are 125/3 ns.
+inline uint64_t get_cntfrq() {
+    uint64_t f;
+    asm volatile("mrs %0, cntfrq_el0" : "=r" (f));
+    return f;
+}
+
+const double NS_PER_TICK = 1e9 / (double)get_cntfrq();
 
 inline uint64_t get_tsc() {
     uint64_t t;
