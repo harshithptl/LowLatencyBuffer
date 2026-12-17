@@ -6,29 +6,36 @@ Built and benchmarked on an Apple M4 under macOS. The data structures are portab
 
 ## Result
 
-Submit-to-book latency, P50: **5.2 to 8.7 µs**, best run 5.2 µs. Average time inside the book per operation: **1.1 to 1.6 µs**.
+Submit-to-book latency, P50: **125 to 166 ns** across 5 runs. Average time inside the book per operation: **25 to 28 ns**.
 
 | Run | P50 | P99 | Book op mean |
 |---|---|---|---|
-| 1 | 2,030 µs (outlier, see below) | 4,021 µs | 1.59 µs |
-| 2 | 6.9 µs | 942 µs | 1.18 µs |
-| 3 | 8.7 µs | 247 µs | 1.50 µs |
-| 4 | 6.9 µs | 741 µs | 1.23 µs |
-| 5 | 5.2 µs | 591 µs | 1.12 µs |
+| 1 | 166 ns | 18.6 µs | 28.3 ns |
+| 2 | 125 ns | 14.4 µs | 26.7 ns |
+| 3 | 125 ns | 20.7 µs | 27.4 ns |
+| 4 | 125 ns | 3.4 µs | 26.8 ns |
+| 5 | 125 ns | 19.6 µs | 25.3 ns |
 
 What these numbers are:
 
-- **Submit-to-book** is measured from the producer's timestamp, taken just before it pushes into the ring, to the moment the consumer finishes the book operation. It includes the cross-core handoff, which dominates it. It is not the cost of matching alone.
+- **Submit-to-book** is measured from the producer's timestamp, taken just before it pushes into the ring, to the moment the consumer finishes the book operation. It includes the cross-core handoff, which is the largest part of the median, and any time spent queued behind earlier messages. It is not the cost of matching alone. In a separate ring-only benchmark (not in this repo yet), a one-way handoff measured 35 to 60 ns.
 - **Book op** is `submit()` or `cancel()` timed by itself on the consumer thread. That is the matching cost.
-- The timer ticks at 24 MHz (41.67 ns per tick), so every number is quantized to that. 5.2 µs is exactly 125 ticks.
-- P99 and max come from the macOS scheduler preempting a thread, not from the code. The first run after a build landed in the milliseconds the same way. macOS has no hard thread pinning (see Measurement notes).
+- The counter (`cntvct_el0`) reports 1 GHz on the M4 (`cntfrq_el0`), so one tick is 1 ns, but its value only advances in steps of about 41.67 ns. Every number is quantized to that step: 125 ns is three steps. The benchmark reads the frequency from `cntfrq_el0` at startup.
+- **Earlier versions of this README were 41.67× too high.** They assumed a 24 MHz counter (41.67 ns per tick, the unit `mach_absolute_time` uses) and reported a P50 of 5.2 µs, which was really 125 ns. A second clock (`std::chrono::steady_clock`) confirms the corrected figures.
+- P99 and max come from moments when the work ring backs up: a preemption by the macOS scheduler or a slow stretch lets hundreds of messages queue, and each one waits for the ones ahead of it. macOS has no hard thread pinning (see Measurement notes).
 - Every run processes the same deterministic order flow (seed 12345) and ends with the same book: 32,527 fills, 23,451 resting orders.
 
-Setup for the table above: Apple M4 (4 performance + 6 efficiency cores), 16 GB, macOS 15.7.3, Homebrew Clang 22.1.0, CMake 4.2.3, Release build, commit `1c5ad00`, 5 consecutive runs.
+Setup for the table above: Apple M4 (4 performance + 6 efficiency cores), 16 GB, macOS 15.7.3, Homebrew Clang 22.1.0, CMake 4.2.3, Release build, 5 consecutive runs on battery power, December 2026.
 
 ### The id lookup fix
 
-The first version mapped order ids to orders with `std::unordered_map`, and the P50 was about 2.4 ms: each insert allocated a hash node, and lookups walked cold buckets. Replacing it with a `std::vector<Order*>` indexed directly by id (one allocation at startup, one load per lookup) brought the P50 down to 5.2 µs. That matches the ring alone with no book behind it, so the book adds no visible latency at this timer's resolution.
+The first version mapped order ids to orders with `std::unordered_map`. That version was never committed, so the numbers below come from a reconstruction of it, measured in December 2026 against the current code.
+
+- **Per operation, the map costs about 30 ns more.** Replaying the same order flow on one thread with no rings, a book operation averaged 47 ns with the map and 16 ns with the vector. (The threaded table above shows 25 to 28 ns for the vector, probably because there each new Order has to be fetched from the producer core's cache.) Each insert allocates a hash node, each erase frees one, lookups follow pointers through memory, and growing the table rehashes everything (the slowest single operation took about 78 µs).
+- **End to end, the P50 went from about 59 µs to 125 ns.** That is far more than the per-operation cost. At 47 ns per operation the consumer falls behind the unpaced producer, so the 1,024-slot work ring fills and each message waits behind about a thousand others. Reserving the map's capacity up front did not prevent it (P50 about 55 µs).
+- **With the producer paced, the gap is small.** At one message every microsecond, the map version's P50 was 125 ns and the vector's 83 ns. The fix matters because it keeps the consumer comfortably faster than the input rate.
+
+Replacing the map with a `std::vector<Order*>` indexed directly by id (one allocation at startup, one load per lookup) is what keeps the consumer ahead.
 
 ## What's in the repo
 
@@ -113,13 +120,13 @@ Best bid, Best ask
 
 - Threads get `QOS_CLASS_USER_INTERACTIVE` and `THREAD_AFFINITY_POLICY` tags. On macOS these are hints that steer toward performance cores. They do not pin a thread to a core the way Linux does.
 - The consumer hot-spins when the ring is empty. Yielding on idle made macOS deschedule it between bursts.
-- `thread_time_constraint_policy` (macOS real-time scheduling) is requested but currently fails with `KERN_INVALID_ARGUMENT` and prints a warning. It does not affect results.
+- `thread_time_constraint_policy` (macOS real-time scheduling) is requested. It used to fail with `KERN_INVALID_ARGUMENT` and print a warning; in the December 2026 runs above it was accepted with no warning. Its effect on the results has not been measured.
 
 ## Limitations
 
 - The benchmark is macOS on Apple Silicon only.
 - No unit tests in this repo. The order book is also used, with tests, in [Clearline](https://github.com/harshithptl/clearline), which adds per-fill reporting and serves it over gRPC.
-- `Order::timestamp_ns` is declared but unused.
+- `Order::timestamp_ns` and `Order::start_tsc` are declared but unused. The latency timestamp travels in `IngressMessage::start_tsc`.
 - Prices are `double` and mapped to a level with `std::round`, so a price between two ticks is silently rounded to the nearest tick instead of rejected.
 
 ## Next
