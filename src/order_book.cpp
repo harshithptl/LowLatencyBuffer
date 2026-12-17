@@ -27,8 +27,10 @@ OrderBook::OrderBook(double  reference_price_,
 uint32_t OrderBook::submit(Order* ord) {
     const int idx = price_to_idx(ord->price);
     if (idx < 0) {
-        // Price outside book's range — reject and reclaim the slot.
+        // Price outside book's range — reject and reclaim the slot. Flush
+        // now like every other path, or the slot waits for the next op.
         recycle_order(ord);
+        flush_recycles();
         return 0;
     }
 

@@ -18,7 +18,7 @@ Submit-to-book latency, P50: **125 to 166 ns** across 5 runs. Average time insid
 
 What these numbers are:
 
-- **Submit-to-book** is measured from the producer's timestamp, taken just before it pushes into the ring, to the moment the consumer finishes the book operation. It includes the cross-core handoff, which is the largest part of the median, and any time spent queued behind earlier messages. It is not the cost of matching alone. In a separate ring-only benchmark (not in this repo yet), a one-way handoff measured 35 to 60 ns.
+- **Submit-to-book** is measured from the producer's timestamp, taken just before it pushes into the ring, to the moment the consumer finishes the book operation. It includes the cross-core handoff, which is the largest part of the median, and any time spent queued behind earlier messages. It is not the cost of matching alone. With the ring alone (`ring_bench`, see Benchmarks), a one-way handoff measures 35 to 60 ns.
 - **Book op** is `submit()` or `cancel()` timed by itself on the consumer thread. That is the matching cost.
 - The counter (`cntvct_el0`) reports 1 GHz on the M4 (`cntfrq_el0`), so one tick is 1 ns, but its value only advances in steps of about 41.67 ns. Every number is quantized to that step: 125 ns is three steps. The benchmark reads the frequency from `cntfrq_el0` at startup.
 - **Earlier versions of this README were 41.67× too high.** They assumed a 24 MHz counter (41.67 ns per tick, the unit `mach_absolute_time` uses) and reported a P50 of 5.2 µs, which was really 125 ns. A second clock (`std::chrono::steady_clock`) confirms the corrected figures.
@@ -50,6 +50,11 @@ src/
   slab_allocator.cpp
   order_book.cpp
 main.cpp                producer (order flow generator) / consumer (matching engine) benchmark
+bench/
+  ring_bench.cpp        the SPSC ring alone: ping-pong, paced and flood
+  book_bench.cpp        the order book alone: cost per operation type, worst cases, depth
+tests/
+  order_book_test.cpp   matching rules: price-time priority, partial fills, cancels, rejects
 CMakeLists.txt
 ```
 
@@ -100,7 +105,10 @@ Requires a C++26-capable compiler (recent Clang or GCC) and CMake 3.25 or newer.
 ```bash
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
 cmake --build build -j
-./build/LowLatencyBuffer
+./build/LowLatencyBuffer             # full system: producer, ring, book
+ctest --test-dir build               # matching tests
+./build/book_bench                   # the book alone
+./build/ring_bench pingpong m16      # the ring alone (modes: pingpong, pingpong_raw, paced, flood, floodlat)
 ```
 
 Release builds use `-O3 -mcpu=apple-m4 -ffast-math -flto` on Apple ARM, `-march=native` elsewhere.
@@ -122,14 +130,88 @@ Best bid, Best ask
 - The consumer hot-spins when the ring is empty. Yielding on idle made macOS deschedule it between bursts.
 - `thread_time_constraint_policy` (macOS real-time scheduling) is requested. It used to fail with `KERN_INVALID_ARGUMENT` and print a warning; in the December 2026 runs above it was accepted with no warning. Its effect on the results has not been measured.
 
+## Tests
+
+`tests/order_book_test.cpp` checks the matching rules through the book's public API and the recycle ring: resting orders, exact and partial fills, price priority before time priority, limit prices, sweeps across levels, the sell side, cancel rules (found, repeated, unknown, out of range), top-of-book moving after a cancel, and rejection of out-of-range prices. 13 tests, 65 checks, passing in Debug and Release.
+
+Writing them found one bug: a rejected order was queued for recycling but not flushed, so its slab slot only came back on the next operation. Fixed.
+
+The ring was also run under ThreadSanitizer (ping-pong, paced and flood modes, about 2.4 million handoffs) with no reports. A deliberate race in a test program was reported, so the tool was active.
+
+## Benchmarks
+
+Both run on one machine with nothing pinned, so treat them as a guide, not a specification. Ranges are across 3 runs (book) or 10-run medians on two days (ring), Release build, December 2026.
+
+### The ring alone (`ring_bench`)
+
+Every mode checks that messages arrive in order.
+
+| Measurement | Result |
+|---|---|
+| One-way handoff (`pingpong_raw`: whole run timed once) | 35 to 40 ns |
+| One-way handoff (`pingpong`: timer read every trip) | 58 to 68 ns |
+| Paced, one message every 2 µs, P50 | 83 ns |
+| Throughput, 16-byte messages | 218 to 266 million/s |
+| Throughput, messages padded to 128 bytes | 35 million/s |
+
+Padding each slot to its own cache line does not change latency and cuts throughput about 7×: unpadded, 8 messages share a line and cross between cores together.
+
+### The book alone (`book_bench`)
+
+Single-threaded, straight into the book. Each figure includes 9 to 16 ns of timer overhead (two `isb; mrs` reads), measured and printed by the benchmark.
+
+**Cost by operation type**, same order flow as `main.cpp`, mean ns:
+
+| Operation | Share | Mean |
+|---|---|---|
+| Passive insert | 60% | 12 to 16 |
+| Aggressive (at least one fill) | 10% | 37 to 50 |
+| Cancel, order found | 9% | 35 to 47 |
+| Cancel, order already gone | 21% | 9 to 13 |
+| All | | 16 to 21 |
+
+Two thirds of cancels target orders that were already filled or cancelled; those are a single load and cost almost nothing.
+
+**Top-of-book walk.** When the best level empties, the book walks to the next non-empty level. Mean ns for the operation that empties it:
+
+| Next level is N away | Fill empties it | Cancel empties it |
+|---|---|---|
+| 1 | 13 to 16 | 17 to 21 |
+| 10 | 14 to 17 | 18 to 21 |
+| 100 | 37 to 42 | 42 to 45 |
+| 1,000 | 257 to 258 | 281 to 298 |
+
+Emptying a whole side is the worst case: the walk runs to the end of the 1,001-level band, about 260 ns.
+
+**Sweeps.** One buy filling every order on L levels of K orders:
+
+| Fills | Whole operation | Per fill |
+|---|---|---|
+| 1 | 12 to 15 ns | 12 to 15 ns |
+| 10 | 44 to 56 ns | 4.4 to 5.6 ns |
+| 100 | 0.54 to 0.67 µs | 5.4 to 6.7 ns |
+| 1,000 | 5.6 to 6.4 µs | 5.6 to 6.4 ns |
+
+**Depth.** D orders resting, then 100,000 operations, half cancels of random live orders and half passive inserts, mean ns:
+
+| Resting orders | Order memory | Insert | Cancel | Cancel P99 |
+|---|---|---|---|---|
+| 1,000 | 0.1 MiB | 15 | 22 | 42 |
+| 10,000 | 1.2 MiB | 14 to 15 | 25 to 26 | 42 |
+| 100,000 | 12 MiB | 15 to 16 | 51 to 82 | 208 to 250 |
+| 1,000,000 | 122 MiB | 16 to 17 | 264 to 269 | 458 |
+
+Inserts stay flat. Cancels slow down once the Orders no longer fit in cache: a cancel follows a chain of dependent loads (the `id_map` slot, the Order, its neighbours in the FIFO), and with a million resting orders each one is likely a trip to main memory.
+
 ## Limitations
 
 - The benchmark is macOS on Apple Silicon only.
-- No unit tests in this repo. The order book is also used, with tests, in [Clearline](https://github.com/harshithptl/clearline), which adds per-fill reporting and serves it over gRPC.
+- Tests cover the matching rules on one thread. There are no stress tests of the two threads together beyond the ThreadSanitizer run. The order book is also used in [Clearline](https://github.com/harshithptl/clearline), which adds per-fill reporting and serves it over gRPC.
 - `Order::timestamp_ns` and `Order::start_tsc` are declared but unused. The latency timestamp travels in `IngressMessage::start_tsc`.
 - Prices are `double` and mapped to a level with `std::round`, so a price between two ticks is silently rounded to the nearest tick instead of rejected.
 
 ## Next
 
 - Linux `PREEMPT_RT` port with real core pinning, to measure the ring without macOS scheduler noise.
-- Move the benchmark out of `main.cpp` into separate scenarios (ring alone, varying ring sizes, slab pressure).
+- Benchmark scenarios still missing: varying ring sizes and slab pressure.
+- Integer tick prices instead of `double`.
