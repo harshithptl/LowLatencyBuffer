@@ -28,15 +28,15 @@ struct Rig {
     llb::SPSCBuffer<llb::Order*> recycle{8192};
     llb::OrderBook book;
     uint64_t next_id = 0;
-    Rig(size_t slab_orders, size_t max_ids) : slab(slab_orders), book(100.00, 0.01, 500, max_ids, recycle) {}
-    llb::Order* make(double price, uint32_t qty, char side) {
+    Rig(size_t slab_orders, size_t max_ids) : slab(slab_orders), book(10'000, 1, 500, max_ids, recycle) {}   // cents
+    llb::Order* make(int64_t price, uint32_t qty, char side) {
         llb::Order* o = slab.create_order(next_id++, price, qty, side);
         if (!o) { std::fprintf(stderr, "slab exhausted\n"); std::exit(1); }
         return o;
     }
     void drain() { llb::Order* o; while (recycle.try_pop(o)) slab.deallocate(o); }
 };
-static double price_at(int idx) { return 100.00 + (idx - 500) * 0.01; }
+static int64_t price_at(int idx) { return 10'000 + (idx - 500); }   // cents at level idx
 
 struct Stats {                     // per-sample ticks; mean from the exact sum
     std::vector<uint64_t> v;
@@ -72,9 +72,9 @@ static void mix() {
             bucket = hit ? &cancel_hit : &cancel_miss;
         } else {
             const bool buy = (rng() & 1u);
-            double price; uint32_t qty;
-            if (do_aggressive) { price = buy ? 100.10 : 99.90; qty = 30; }
-            else { const double off = 0.01 * ((rng() % 15) + 1); price = buy ? (100.00 - off) : (100.00 + off); qty = 10; }
+            int64_t price; uint32_t qty;   // cents, same draws as main.cpp
+            if (do_aggressive) { price = buy ? 10'010 : 9'990; qty = 30; }
+            else { const int64_t off = static_cast<int64_t>(rng() % 15) + 1; price = buy ? (10'000 - off) : (10'000 + off); qty = 10; }
             llb::Order* o = r->make(price, qty, buy ? 'B' : 'S');
             t0 = tsc(); const uint32_t fills = r->book.submit(o); t1 = tsc();
             bucket = fills ? &aggressive : &passive;

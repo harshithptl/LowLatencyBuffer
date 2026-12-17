@@ -1,18 +1,29 @@
 #include "../include/llb/order_book.hpp"
 #include <algorithm>
-#include <cmath>
+#include <stdexcept>
 
 namespace llb {
 
-OrderBook::OrderBook(double  reference_price_,
-                     double  tick_size_,
+// Validated in the initializer list so a bad argument throws before the
+// level arrays are sized from it.
+static int64_t checked_tick_size(int64_t tick_size) {
+    if (tick_size <= 0) throw std::invalid_argument("tick_size must be > 0");
+    return tick_size;
+}
+static int checked_ticks_each_side(int ticks_each_side) {
+    if (ticks_each_side < 0) throw std::invalid_argument("ticks_each_side must be >= 0");
+    return ticks_each_side;
+}
+
+OrderBook::OrderBook(int64_t reference_price_,
+                     int64_t tick_size_,
                      int     ticks_each_side_,
                      size_t  max_order_id,
                      SPSCBuffer<Order*>& recycle_ring_)
   : reference_price(reference_price_),
-    tick_size(tick_size_),
-    ticks_each_side(ticks_each_side_),
-    total_levels(2 * ticks_each_side_ + 1),
+    tick_size(checked_tick_size(tick_size_)),
+    ticks_each_side(checked_ticks_each_side(ticks_each_side_)),
+    total_levels(2 * ticks_each_side + 1),
     bids(total_levels),                 // value-initialized → all fields zero
     asks(total_levels),
     best_ask_idx(total_levels),         // sentinel: no asks
@@ -90,25 +101,30 @@ bool OrderBook::cancel(uint64_t order_id) {
     return true;
 }
 
-double OrderBook::best_bid_price() const {
-    return has_bids() ? idx_to_price(best_bid_idx) : -1.0;
+int64_t OrderBook::best_bid_price() const {
+    return has_bids() ? idx_to_price(best_bid_idx) : -1;
 }
 
-double OrderBook::best_ask_price() const {
-    return has_asks() ? idx_to_price(best_ask_idx) : -1.0;
+int64_t OrderBook::best_ask_price() const {
+    return has_asks() ? idx_to_price(best_ask_idx) : -1;
 }
 
 // ─── private helpers ─────────────────────────────────────────────────────────
 
-int OrderBook::price_to_idx(double price) const {
-    const double ticks_from_ref = (price - reference_price) / tick_size;
-    const int idx = static_cast<int>(std::round(ticks_from_ref)) + ticks_each_side;
-    if (idx < 0 || idx >= total_levels) return -1;
-    return idx;
+// Exact integer arithmetic: a price between two ticks is rejected rather
+// than rounded. The subtraction is overflow-checked so extreme int64
+// prices are rejected instead of wrapping.
+int OrderBook::price_to_idx(int64_t price) const {
+    int64_t offset;
+    if (__builtin_sub_overflow(price, reference_price, &offset)) return -1;
+    const int64_t ticks = offset / tick_size;
+    if (ticks * tick_size != offset) return -1;            // between two ticks
+    if (ticks < -ticks_each_side || ticks > ticks_each_side) return -1;   // outside the band
+    return static_cast<int>(ticks + ticks_each_side);
 }
 
-double OrderBook::idx_to_price(int idx) const {
-    return reference_price + (idx - ticks_each_side) * tick_size;
+int64_t OrderBook::idx_to_price(int idx) const {
+    return reference_price + static_cast<int64_t>(idx - ticks_each_side) * tick_size;
 }
 
 // Append to FIFO tail. O(1). Uses the intrusive next/prev in Order.

@@ -6,6 +6,8 @@
 #include <thread>
 #include <atomic>
 #include <cstdint>
+#include <cstdio>
+#include <string>
 #include <pthread.h>
 #include <mach/thread_policy.h>
 #include <mach/thread_act.h>
@@ -91,9 +93,10 @@ int main() {
     const size_t total_msgs      = warm_up + iters;
     const size_t slab_size       = 131'072;   // 128k — book can grow before hitting slab pressure
 
-    const double ref_price       = 100.00;
-    const double tick_size       = 0.01;
-    const int    ticks_each_side = 500;   // ±$5 range → 1001 levels per side
+    // Prices are int64_t cents: $100.00 is 10000, one tick is 1 cent.
+    const int64_t ref_price       = 10'000;
+    const int64_t tick_size       = 1;
+    const int     ticks_each_side = 500;  // ±$5 range → 1001 levels per side
 
     llb::SlabAllocator                    allocator(slab_size);
     llb::SPSCBuffer<llb::IngressMessage>  work_ring(ring_capacity);
@@ -174,7 +177,7 @@ int main() {
 
         // Allocate + placement-construct an Order. If the slab is empty,
         // drain recycled orders and retry.
-        auto make_order = [&](double price, uint32_t qty, char side) -> llb::Order* {
+        auto make_order = [&](int64_t price, uint32_t qty, char side) -> llb::Order* {
             llb::Order* ord = allocator.create_order(next_id, price, qty, side);
             while (!ord) {
                 drain_recycle();
@@ -198,17 +201,17 @@ int main() {
                 msg.cancel_id = rng() % next_id;
             } else {
                 const bool buy = (rng() & 1u);
-                double   price;
+                int64_t  price;   // cents
                 uint32_t qty;
 
                 if (do_aggressive) {
                     // Cross the spread; larger qty sweeps more depth.
-                    price = buy ? 100.10 : 99.90;
+                    price = buy ? 10'010 : 9'990;
                     qty   = 30;
                 } else {
                     // Passive: bids below mid, asks above mid; 1-15 cent offset.
-                    const double offset = 0.01 * ((rng() % 15) + 1);
-                    price = buy ? (100.00 - offset) : (100.00 + offset);
+                    const int64_t offset = static_cast<int64_t>(rng() % 15) + 1;
+                    price = buy ? (10'000 - offset) : (10'000 + offset);
                     qty   = 10;
                 }
 
@@ -271,11 +274,17 @@ int main() {
         std::cout << "Book op mean   : " << (double)book_op_tick_sum / n * NS_PER_TICK << " ns" << std::endl;
         std::cout << "Book op max    : " << (double)book_op_tick_max * NS_PER_TICK << " ns" << std::endl;
     }
+    // Cents → "99.95" for display only; the book never sees a float.
+    auto dollars = [](int64_t cents) {
+        char buf[32];
+        std::snprintf(buf, sizeof buf, "%lld.%02lld", (long long)(cents / 100), (long long)(cents % 100));
+        return std::string(buf);
+    };
     if (book.has_bids()) {
-        std::cout << "Best bid       : " << book.best_bid_price() << std::endl;
+        std::cout << "Best bid       : " << dollars(book.best_bid_price()) << std::endl;
     }
     if (book.has_asks()) {
-        std::cout << "Best ask       : " << book.best_ask_price() << std::endl;
+        std::cout << "Best ask       : " << dollars(book.best_ask_price()) << std::endl;
     }
 
     return 0;
