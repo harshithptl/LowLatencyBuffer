@@ -31,10 +31,11 @@ static_assert(std::is_trivially_copyable_v<PriceLevel>);
 // out-of-range prices are rejected.
 //
 // Ownership: OrderBook is single-threaded — the consumer thread owns
-// the book. It also owns the slab (via reference), so orders that get
-// fully filled or cancelled are deallocated locally with no recycle
-// ring. Producers push into a work ring; the consumer pops and calls
-// submit()/cancel() on this class.
+// the book. It never frees memory: orders that are fully filled,
+// cancelled or rejected are pushed to the recycle ring, and the
+// producer thread returns them to the slab, so the slab stays
+// single-threaded. Producers push into a work ring; the consumer pops
+// and calls submit()/cancel() on this class.
 class OrderBook {
 public:
     // reference_price: the array's midpoint, at index ticks_each_side.
