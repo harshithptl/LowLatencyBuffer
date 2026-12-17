@@ -42,9 +42,19 @@ add_executable(LowLatencyBuffer main.cpp src/slab_allocator.cpp src/order_book.c
 # Linking llb_core gives main.cpp access to the include/ folder and the O3 flags
 target_link_libraries(LowLatencyBuffer PRIVATE llb_core Threads::Threads)
 
-# --- 6. Future-Proofing Subdirectories ---
-# Uncomment these as you add files to those folders
-# add_subdirectory(src)
-# add_subdirectory(apps)
-# add_subdirectory(tests)
-# add_subdirectory(benchmarks)
+set(LLB_ENGINE_SOURCES src/slab_allocator.cpp src/order_book.cpp)
+
+# --- 6. Benchmarks ---
+# ring_bench: the SPSC ring alone (latency, paced latency, throughput).
+add_executable(ring_bench bench/ring_bench.cpp)
+target_link_libraries(ring_bench PRIVATE llb_core Threads::Threads)
+
+# book_bench: the order book alone, single-threaded.
+add_executable(book_bench bench/book_bench.cpp ${LLB_ENGINE_SOURCES})
+target_link_libraries(book_bench PRIVATE llb_core)
+
+# --- 7. Tests ---
+enable_testing()
+add_executable(order_book_test tests/order_book_test.cpp ${LLB_ENGINE_SOURCES})
+target_link_libraries(order_book_test PRIVATE llb_core)
+add_test(NAME order_book_test COMMAND order_book_test)
