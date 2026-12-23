@@ -26,9 +26,11 @@ static_assert(std::is_trivially_copyable_v<PriceLevel>);
 // Central-limit order book with price-time priority.
 //
 // Storage: two flat arrays (bids and asks), each of size
-// (2 * ticks_each_side + 1). Price is mapped to an integer index by
-// ticks from a fixed reference price. Level lookup is a single load;
-// out-of-range prices are rejected.
+// (2 * ticks_each_side + 1). Prices are int64_t in integer price units
+// (cents in the benchmark), so there is no floating-point rounding.
+// A price maps to index (price - reference_price) / tick_size +
+// ticks_each_side. Level lookup is a single load; prices outside the
+// band, or between two ticks, are rejected.
 //
 // Ownership: OrderBook is single-threaded — the consumer thread owns
 // the book. It never frees memory: orders that are fully filled,
@@ -38,8 +40,11 @@ static_assert(std::is_trivially_copyable_v<PriceLevel>);
 // and calls submit()/cancel() on this class.
 class OrderBook {
 public:
-    // reference_price: the array's midpoint, at index ticks_each_side.
-    // tick_size:       gap between adjacent price levels.
+    // reference_price: the array's midpoint, at index ticks_each_side,
+    //                  in integer price units.
+    // tick_size:       gap between adjacent price levels, in the same
+    //                  units. Must be > 0; throws std::invalid_argument
+    //                  otherwise (also if ticks_each_side < 0).
     // ticks_each_side: how many ticks the book extends on either side.
     //                  Total levels = 2 * ticks_each_side + 1.
     // max_order_id:    upper bound on order IDs that will ever be
@@ -50,8 +55,8 @@ public:
     //                  The producer thread drains this ring and calls
     //                  allocator.deallocate() from its own thread —
     //                  the slab stays single-threaded.
-    OrderBook(double  reference_price,
-              double  tick_size,
+    OrderBook(int64_t reference_price,
+              int64_t tick_size,
               int     ticks_each_side,
               size_t  max_order_id,
               SPSCBuffer<Order*>& recycle_ring);
@@ -59,8 +64,8 @@ public:
     // Submit a new order. Attempts to match against the opposite side
     // as an aggressive order; any unfilled remainder rests in the book
     // at ord->price. Returns the number of fills generated (0 or more).
-    // Orders with a price outside the book's range are rejected and
-    // returned to the slab.
+    // Orders with a price outside the book's range or between two
+    // ticks are rejected and returned to the slab.
     uint32_t submit(Order* ord);
 
     // Cancel a resting order by ID. Returns true on success, false if
@@ -73,12 +78,12 @@ public:
     size_t   resting_count() const { return resting_count_; }
     bool     has_bids() const { return best_bid_idx >= 0; }
     bool     has_asks() const { return best_ask_idx < total_levels; }
-    double   best_bid_price() const;
-    double   best_ask_price() const;
+    int64_t  best_bid_price() const;   // -1 if there are no bids
+    int64_t  best_ask_price() const;   // -1 if there are no asks
 
 private:
-    const double reference_price;
-    const double tick_size;
+    const int64_t reference_price;
+    const int64_t tick_size;
     const int    ticks_each_side;
     const int    total_levels;
 
@@ -121,8 +126,8 @@ private:
     size_t pending_count = 0;
 
     // Helpers.
-    int    price_to_idx(double price) const;
-    double idx_to_price(int idx) const;
+    int     price_to_idx(int64_t price) const;   // -1 if out of band or off tick
+    int64_t idx_to_price(int idx) const;
 
     void     insert_into_level(PriceLevel& level, Order* ord);
     void     unlink_from_level(PriceLevel& level, Order* ord);

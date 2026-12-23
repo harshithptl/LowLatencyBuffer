@@ -6,15 +6,15 @@ Built and benchmarked on an Apple M4 under macOS. The data structures are portab
 
 ## Result
 
-Submit-to-book latency, P50: **125 to 166 ns** across 5 runs. Average time inside the book per operation: **25 to 28 ns**.
+Submit-to-book latency, P50: **125 to 166 ns** across 5 runs. Average time inside the book per operation: **23 to 28 ns**.
 
 | Run | P50 | P99 | Book op mean |
 |---|---|---|---|
-| 1 | 166 ns | 18.6 µs | 28.3 ns |
-| 2 | 125 ns | 14.4 µs | 26.7 ns |
-| 3 | 125 ns | 20.7 µs | 27.4 ns |
-| 4 | 125 ns | 3.4 µs | 26.8 ns |
-| 5 | 125 ns | 19.6 µs | 25.3 ns |
+| 1 | 166 ns | 21.5 µs | 28.4 ns |
+| 2 | 125 ns | 16.4 µs | 26.2 ns |
+| 3 | 125 ns | 2.8 µs | 24.4 ns |
+| 4 | 125 ns | 19.0 µs | 24.4 ns |
+| 5 | 125 ns | 18.0 µs | 22.9 ns |
 
 What these numbers are:
 
@@ -24,6 +24,7 @@ What these numbers are:
 - **Earlier versions of this README were 41.67× too high.** They assumed a 24 MHz counter (41.67 ns per tick, the unit `mach_absolute_time` uses) and reported a P50 of 5.2 µs, which was really 125 ns. A second clock (`std::chrono::steady_clock`) confirms the corrected figures.
 - P99 and max come from moments when the work ring backs up: a preemption by the macOS scheduler or a slow stretch lets hundreds of messages queue, and each one waits for the ones ahead of it. macOS has no hard thread pinning (see Measurement notes).
 - Every run processes the same deterministic order flow (seed 12345) and ends with the same book: 32,527 fills, 23,451 resting orders.
+- Not every run looks like the table. In the batch of five run straight after a build, the first run's consumer fell behind and the work ring filled (P50 16 µs), and another ran with book operations twice as slow (P50 333 ns), which looks like time on an efficiency core. macOS gives no way to rule either out.
 
 Setup for the table above: Apple M4 (4 performance + 6 efficiency cores), 16 GB, macOS 15.7.3, Homebrew Clang 22.1.0, CMake 4.2.3, Release build, 5 consecutive runs on battery power, December 2026.
 
@@ -81,7 +82,7 @@ CMakeLists.txt
 
 ### Order book
 
-- **Flat arrays per side.** `bids[]` and `asks[]` each hold `2 * ticks_each_side + 1` levels (1,001 in the benchmark: plus or minus $5 at a $0.01 tick around $100). A price maps to an index by its tick distance from the reference price, so finding a level is one array load. Prices out of range are rejected.
+- **Flat arrays per side.** `bids[]` and `asks[]` each hold `2 * ticks_each_side + 1` levels (1,001 in the benchmark: plus or minus $5 at a $0.01 tick around $100). Prices are `int64_t` in integer price units (cents in the benchmark), so there is no floating-point rounding. A price maps to index `(price − reference_price) / tick_size + ticks_each_side`, so finding a level is one array load. Prices outside the band, or between two ticks, are rejected; the subtraction is overflow-checked.
 - **Price-time priority.** Each level is an intrusive doubly-linked FIFO, built from the `next`/`prev` links inside `Order`. Matching consumes from the head (oldest first) and new orders append at the tail. Cancels unlink in O(1).
 - **Top of book** is tracked as `best_bid_idx` / `best_ask_idx` and walked past empty levels after a level drains.
 - **O(1) cancel by id** through the direct-indexed `id_map` described above. Ids must be below `max_order_id`.
@@ -132,7 +133,7 @@ Best bid, Best ask
 
 ## Tests
 
-`tests/order_book_test.cpp` checks the matching rules through the book's public API and the recycle ring: resting orders, exact and partial fills, price priority before time priority, limit prices, sweeps across levels, the sell side, cancel rules (found, repeated, unknown, out of range), top-of-book moving after a cancel, and rejection of out-of-range prices. 13 tests, 65 checks, passing in Debug and Release.
+`tests/order_book_test.cpp` checks the matching rules through the book's public API and the recycle ring: resting orders, exact and partial fills, price priority before time priority, limit prices, sweeps across levels, the sell side, cancel rules (found, repeated, unknown, out of range), top-of-book moving after a cancel, rejection of out-of-range and between-tick prices, extreme `int64` prices without overflow, and invalid book parameters. 16 tests, 78 checks, passing in Debug and Release.
 
 Writing them found one bug: a rejected order was queued for recycling but not flushed, so its slab slot only came back on the next operation. Fixed.
 
@@ -158,17 +159,17 @@ Padding each slot to its own cache line does not change latency and cuts through
 
 ### The book alone (`book_bench`)
 
-Single-threaded, straight into the book. Each figure includes 9 to 16 ns of timer overhead (two `isb; mrs` reads), measured and printed by the benchmark.
+Single-threaded, straight into the book. Each figure includes 9 to 12 ns of timer overhead (two `isb; mrs` reads), measured and printed by the benchmark.
 
 **Cost by operation type**, same order flow as `main.cpp`, mean ns:
 
 | Operation | Share | Mean |
 |---|---|---|
-| Passive insert | 60% | 12 to 16 |
-| Aggressive (at least one fill) | 10% | 37 to 50 |
-| Cancel, order found | 9% | 35 to 47 |
-| Cancel, order already gone | 21% | 9 to 13 |
-| All | | 16 to 21 |
+| Passive insert | 60% | 10 to 13 |
+| Aggressive (at least one fill) | 10% | 38 to 53 |
+| Cancel, order found | 9% | 32 to 54 |
+| Cancel, order already gone | 21% | 9 to 12 |
+| All | | 15 to 20 |
 
 Two thirds of cancels target orders that were already filled or cancelled; those are a single load and cost almost nothing.
 
@@ -176,30 +177,30 @@ Two thirds of cancels target orders that were already filled or cancelled; those
 
 | Next level is N away | Fill empties it | Cancel empties it |
 |---|---|---|
-| 1 | 13 to 16 | 17 to 21 |
-| 10 | 14 to 17 | 18 to 21 |
-| 100 | 37 to 42 | 42 to 45 |
-| 1,000 | 257 to 258 | 281 to 298 |
+| 1 | 12 to 14 | 12 to 14 |
+| 10 | 14 to 17 | 13 to 14 |
+| 100 | 38 to 40 | 36 to 39 |
+| 1,000 | 274 to 277 | 255 to 257 |
 
-Emptying a whole side is the worst case: the walk runs to the end of the 1,001-level band, about 260 ns.
+Emptying a whole side is the worst case: the walk runs to the end of the 1,001-level band, about 255 to 275 ns.
 
 **Sweeps.** One buy filling every order on L levels of K orders:
 
 | Fills | Whole operation | Per fill |
 |---|---|---|
-| 1 | 12 to 15 ns | 12 to 15 ns |
-| 10 | 44 to 56 ns | 4.4 to 5.6 ns |
-| 100 | 0.54 to 0.67 µs | 5.4 to 6.7 ns |
-| 1,000 | 5.6 to 6.4 µs | 5.6 to 6.4 ns |
+| 1 | 12 to 13 ns | 12 to 13 ns |
+| 10 | 45 to 48 ns | 4.5 to 4.8 ns |
+| 100 | 0.53 to 0.58 µs | 5.3 to 5.8 ns |
+| 1,000 | 5.5 to 5.6 µs | 5.5 to 5.6 ns |
 
 **Depth.** D orders resting, then 100,000 operations, half cancels of random live orders and half passive inserts, mean ns:
 
 | Resting orders | Order memory | Insert | Cancel | Cancel P99 |
 |---|---|---|---|---|
-| 1,000 | 0.1 MiB | 15 | 22 | 42 |
-| 10,000 | 1.2 MiB | 14 to 15 | 25 to 26 | 42 |
-| 100,000 | 12 MiB | 15 to 16 | 51 to 82 | 208 to 250 |
-| 1,000,000 | 122 MiB | 16 to 17 | 264 to 269 | 458 |
+| 1,000 | 0.1 MiB | 11 | 19 | 42 |
+| 10,000 | 1.2 MiB | 12 | 22 to 23 | 42 |
+| 100,000 | 12 MiB | 13 to 15 | 82 to 127 | 250 to 334 |
+| 1,000,000 | 122 MiB | 14 to 16 | 271 to 322 | 459 to 1,625 |
 
 Inserts stay flat. Cancels slow down once the Orders no longer fit in cache: a cancel follows a chain of dependent loads (the `id_map` slot, the Order, its neighbours in the FIFO), and with a million resting orders each one is likely a trip to main memory.
 
@@ -208,10 +209,8 @@ Inserts stay flat. Cancels slow down once the Orders no longer fit in cache: a c
 - The benchmark is macOS on Apple Silicon only.
 - Tests cover the matching rules on one thread. There are no stress tests of the two threads together beyond the ThreadSanitizer run. The order book is also used in [Clearline](https://github.com/harshithptl/clearline), which adds per-fill reporting and serves it over gRPC.
 - `Order::timestamp_ns` and `Order::start_tsc` are declared but unused. The latency timestamp travels in `IngressMessage::start_tsc`.
-- Prices are `double` and mapped to a level with `std::round`, so a price between two ticks is silently rounded to the nearest tick instead of rejected.
 
 ## Next
 
 - Linux `PREEMPT_RT` port with real core pinning, to measure the ring without macOS scheduler noise.
 - Benchmark scenarios still missing: varying ring sizes and slab pressure.
-- Integer tick prices instead of `double`.
