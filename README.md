@@ -2,6 +2,8 @@
 
 A price-time priority matching engine fed through a lock-free single-producer single-consumer (SPSC) ring buffer, with a slab allocator and a pointer-recycle ring keeping the hot path free of `malloc` and `new`.
 
+On an Apple M4: about 125 ns P50 from submit to book, about 25 ns per book operation, and a 35 to 40 ns one-way handoff through the ring alone.
+
 Built and benchmarked on an Apple M4 under macOS. The data structures are portable C++; the benchmark's timer (`cntvct_el0`) and thread-placement code are ARM/macOS-specific.
 
 ## Result
